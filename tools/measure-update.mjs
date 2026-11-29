@@ -22,6 +22,8 @@ const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 const SW = join(ROOT, 'dist/sw.js');
 const ORIGIN = process.env.MEASURE_ORIGIN || 'http://localhost:4173';
 const URL_APP = `${ORIGIN}/`;
+// src/sw.js の CACHE_PREFIX + 'static-'。版の部分はビルドのたびに変わる
+const STATIC_PREFIX = 'giga-quarto-static-';
 
 const results = [];
 const record = (name, ok, detail) => {
@@ -49,11 +51,21 @@ try {
   await page.evaluate(() => caches.open('townmap-mikke-static-v1'));
 
   const before = await page.evaluate(() => caches.keys());
-  record('旧版のキャッシュができている', before.some((k) => k === 'giga-quarto-static-v2'), JSON.stringify(before));
+  const oldStatic = before.find((k) => k.startsWith(STATIC_PREFIX));
+  record('旧版のキャッシュができている', Boolean(oldStatic), JSON.stringify(before));
+  if (!oldStatic) throw new Error('旧版のキャッシュが無いので、版を上げたときのふるまいを確かめられない');
 
   // --- 新版を置く（APP_VERSION を上げる） -----------------------------
-  const bumped = original.replace('"v2"', '"v3"').replace("'v2'", "'v3'");
-  if (bumped === original) throw new Error('dist/sw.js の APP_VERSION を差し替えられなかった');
+  // 版は決め打ちにしない。ビルドのたびに dist の中身から刻まれる（tools/build-sw.mjs）。
+  // 以前は "v2" を探して "v3" に置きかえていたため、版を中身から刻むようにしてからは
+  // 毎回ここで止まり、更新のふるまいを一度も確かめていなかった。
+  // いま入っている版を、できたキャッシュの名前から読み、それに印を足して新しい版にする。
+  const oldVersion = oldStatic.slice(STATIC_PREFIX.length);
+  const newVersion = `${oldVersion}next`;
+  const quoted = [`"${oldVersion}"`, `'${oldVersion}'`];
+  const hits = quoted.reduce((n, q) => n + original.split(q).length - 1, 0);
+  if (hits !== 1) throw new Error(`dist/sw.js の中に版 ${oldVersion} が ${hits} 個ありました（1 個のはず）`);
+  const bumped = quoted.reduce((s, q) => s.replace(q, q.replace(oldVersion, newVersion)), original);
   await writeFile(SW, bumped);
 
   let navigations = 0;
@@ -86,8 +98,8 @@ try {
   await page.waitForTimeout(1500);
 
   const after = await page.evaluate(() => caches.keys());
-  record('押したら新しい版に切り替わった', after.includes('giga-quarto-static-v3'), JSON.stringify(after));
-  record('古い版のキャッシュが消えた', !after.includes('giga-quarto-static-v2'), JSON.stringify(after));
+  record('押したら新しい版に切り替わった', after.includes(STATIC_PREFIX + newVersion), JSON.stringify(after));
+  record('古い版のキャッシュが消えた', !after.includes(oldStatic), JSON.stringify(after));
   record(
     '他アプリのキャッシュは残っている',
     after.includes('townmap-mikke-static-v1'),
