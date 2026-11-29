@@ -15,8 +15,18 @@
  *   3. CSP 違反・JS エラー
  *   4. 320px 幅で横スクロールが出ないか
  *   5. Service Worker（登録・初回リロード・更新の待機・他アプリのキャッシュ・オフライン）
+ *
+ * 1・2・4 は、艦隊共通の scanPage（.claude/skills/giga-measure/scripts/inpage.mjs）で測る。
+ * 以前はここに手書きの測定があったが、キャンバスで読んだ色をアルファで割り直していた。
+ * getImageData の値はもう割ってあるので 2 度割りになり、半透明の面の上の文字を
+ * 実際より読みやすいと判定してしまう（艦隊の別のアプリでは比 3.19 が 4.45 に化けた）。
+ * 祖先の opacity も見ていなかった。直す場所を 1 つにするため、測り方は共通のものに寄せ、
+ * この道具には「どの画面を、どの順で測るか」だけを残す。
+ * inpage.mjs は正本の写しなので、ここからは直さない（直すなら正本を直して配る）。
  */
 import { chromium, devices } from 'playwright';
+import { readFileSync } from 'node:fs';
+import { scanPage } from '../.claude/skills/giga-measure/scripts/inpage.mjs';
 
 const ORIGIN = process.env.MEASURE_ORIGIN || 'http://localhost:4173';
 const URL_APP = `${ORIGIN}/`;
@@ -27,141 +37,31 @@ const record = (name, ok, detail) => {
   console.log(`${ok ? '✅' : '❌'} ${name}${detail ? ` — ${detail}` : ''}`);
 };
 
-// ---------------------------------------------------------------------------
-// 画面の中で色を測るコード（ページ側で走る）
-// ---------------------------------------------------------------------------
-// 色を読むための共通部分。CONTRAST_SCAN と、図形のしるしの計測で使い回す。
-const CONTRAST_HELPERS = `
-  // ⚠️ Tailwind v4 などは色を oklch() で書き出す。数字だけ拾うと
-  //    oklch(0.554 0.046 257.417) を rgb(0.554, 0.046, 257.417) と読み違え、
-  //    どの要素も「ほぼ真っ黒」と判定されて比が 1.0 付近になる。
-  //    1px 実際に塗って getImageData で読むのがいちばん確実。
-  const cv = document.createElement('canvas');
-  cv.width = cv.height = 1;
-  const ctx = cv.getContext('2d', { willReadFrequently: true });
-  const parse = (s) => {
-    ctx.clearRect(0, 0, 1, 1);
-    ctx.fillStyle = '#000';
-    ctx.fillStyle = s;
-    ctx.fillRect(0, 0, 1, 1);
-    const d = ctx.getImageData(0, 0, 1, 1).data;
-    const a = d[3] / 255;
-    return a === 0 ? [0, 0, 0, 0] : [d[0] / a, d[1] / a, d[2] / a, a];
-  };
-
-  const lin = (c) => { c /= 255; return c <= 0.03928 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4); };
-  const lum = ([r, g, b]) => 0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b);
-  const over = (fg, bg) => {
-    const a = fg[3];
-    return [fg[0] * a + bg[0] * (1 - a), fg[1] * a + bg[1] * (1 - a), fg[2] * a + bg[2] * (1 - a), 1];
-  };
-  const ratio = (a, b) => {
-    const l1 = lum(a), l2 = lum(b);
-    return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
-  };
-
-  // 絵文字はフォント自身の色で描かれ、CSS の color が効かない。除外しないと誤報になる。
-  const EMOJI = /\\p{Extended_Pictographic}/u;
-
-  // 背景をたどる。グラデーション背景は backgroundColor が透明になるので、
-  // backgroundImage も見ないと「白の上の白（比 1.0）」という誤報が出る。
-  const bgOf = (el) => {
-    let node = el, acc = [255, 255, 255, 1];
-    const stack = [];
-    while (node && node !== document.documentElement.parentNode) {
-      const cs = getComputedStyle(node);
-      const c = parse(cs.backgroundColor);
-      if (c[3] > 0) stack.push(c);
-      if (cs.backgroundImage && cs.backgroundImage !== 'none') {
-        // グラデーションの実際の色は取れない。下地として不透明とみなし、
-        // ここでたどるのをやめる（親の白と混ぜて楽観的な数字を出さない）。
-        const m = cs.backgroundImage.match(/(rgba?\\([^)]*\\)|#[0-9a-f]{3,8})/i);
-        if (m) stack.push(parse(m[1]));
-        break;
-      }
-      node = node.parentElement;
-    }
-    for (let i = stack.length - 1; i >= 0; i--) acc = over(stack[i], acc);
-    return acc;
-  };
-`;
-
-const CONTRAST_SCAN = `(() => {
-  ${CONTRAST_HELPERS}
-  const bad = [];
-  for (const el of document.querySelectorAll('*')) {
-    const cs = getComputedStyle(el);
-    if (cs.visibility === 'hidden' || cs.display === 'none' || Number(cs.opacity) === 0) continue;
-
-    // 使用不可の状態は WCAG の対象外。濃くすると「もう済んだもの」が押せるように見える。
-    if (el.disabled || cs.cursor === 'not-allowed' || el.getAttribute('aria-disabled') === 'true') continue;
-
-    const text = Array.from(el.childNodes)
-      .filter((n) => n.nodeType === 3)
-      .map((n) => n.textContent.trim())
-      .join('');
-    if (!text) continue;
-    if (EMOJI.test(text)) continue;
-
-    const rect = el.getBoundingClientRect();
-    if (rect.width < 1 || rect.height < 1) continue;
-
-    const fg = over(parse(cs.color), bgOf(el));
-    const bg = bgOf(el);
-    const r = ratio(fg, bg);
-
-    const px = parseFloat(cs.fontSize);
-    const weight = Number(cs.fontWeight) || 400;
-    const isLarge = px >= 24 || (px >= 18.66 && weight >= 700);
-    const need = isLarge ? 3 : 4.5;
-
-    if (r < need) {
-      bad.push({
-        text: text.slice(0, 24),
-        tag: el.tagName.toLowerCase(),
-        cls: (el.className && el.className.baseVal !== undefined ? el.className.baseVal : String(el.className || '')).slice(0, 60),
-        color: cs.color,
-        fontSize: px,
-        ratio: Math.round(r * 100) / 100,
-        need
-      });
-    }
+// タップ領域の下限。この道具はずっと 44px で測ってきた。quality.config.json に
+// measure.tapMinPx を書いたときは、共通の測定（giga-measure）と同じくそちらに従う。
+// 2 つの道具で下限が食い違うと、片方は合格・片方は不合格という読めない結果になる。
+const TAP_MIN_PX = (() => {
+  try {
+    const conf = JSON.parse(readFileSync(new URL('../quality.config.json', import.meta.url), 'utf8'));
+    const px = Number(conf && conf.measure && conf.measure.tapMinPx);
+    return px > 0 ? px : 44;
+  } catch {
+    return 44;
   }
-  return bad;
-})()`;
+})();
 
-const TAP_SCAN = `(() => {
-  const bad = [];
-  const targets = document.querySelectorAll('a[href], button, input, select, textarea, [role="button"]');
-  for (const el of targets) {
-    const cs = getComputedStyle(el);
-    if (cs.visibility === 'hidden' || cs.display === 'none' || Number(cs.opacity) === 0) continue;
-    if (el.disabled) continue;
-
-    const rect = el.getBoundingClientRect();
-    if (rect.width < 1 || rect.height < 1) continue;
-
-    // ::after で当たり判定だけを広げている場合があるので、疑似要素の実効サイズも見る
-    let w = rect.width, h = rect.height;
-    for (const pseudo of ['::after', '::before']) {
-      const ps = getComputedStyle(el, pseudo);
-      if (ps.content === 'none') continue;
-      const pw = parseFloat(ps.minWidth) || 0;
-      const ph = parseFloat(ps.minHeight) || 0;
-      if (ps.position === 'absolute') { w = Math.max(w, pw); h = Math.max(h, ph); }
-    }
-
-    if (w < 44 || h < 44) {
-      bad.push({
-        text: (el.getAttribute('aria-label') || el.textContent || '').trim().slice(0, 24),
-        tag: el.tagName.toLowerCase(),
-        w: Math.round(w * 10) / 10,
-        h: Math.round(h * 10) / 10
-      });
-    }
-  }
-  return bad;
-})()`;
+// 文字のコントラスト・タップ領域・横へのはみ出しを、いま開いている画面でまとめて測る。
+// 返るのは基準に届かなかったものだけ。checked は「何か所を見たか」で、
+// 何も見ていないのに 0 件、という嘘の合格を見分けるために結果へ添える。
+const scan = (page) => page.evaluate(scanPage, { tapMinPx: TAP_MIN_PX });
+const toScreen = (name, r, { taps = true } = {}) => ({
+  name,
+  bad: r.contrast,
+  texts: r.checked.texts,
+  tap: taps ? r.taps : [],
+  tapsChecked: taps ? r.checked.taps : null
+});
+const none = (n) => (n == null ? '0件' : `0件（${n} か所を測った）`);
 
 // ---------------------------------------------------------------------------
 async function main() {
@@ -190,25 +90,25 @@ async function main() {
     await page.goto(URL_APP, { waitUntil: 'networkidle' });
     await page.waitForTimeout(800);
 
-    const scrollX = await page.evaluate(
-      () => document.documentElement.scrollWidth - document.documentElement.clientWidth
+    const home = await scan(page);
+    const { scrollWidth, clientWidth, offenders } = home.overflow;
+    const scrollX = scrollWidth - clientWidth;
+    record(
+      `[${label}] 横スクロールが出ない`,
+      scrollX <= 0,
+      `はみ出し ${scrollX}px${offenders.length ? ` ${JSON.stringify(offenders)}` : ''}`
     );
-    record(`[${label}] 横スクロールが出ない`, scrollX <= 0, `はみ出し ${scrollX}px`);
 
     // ルール説明を開いた状態も測る（モーダルの中がいちばん見落とされる）
     const screens = [];
-    screens.push({ name: '通常画面', bad: await page.evaluate(CONTRAST_SCAN), tap: await page.evaluate(TAP_SCAN) });
+    screens.push(toScreen('通常画面', home));
 
     // ルール説明は4枚続く。1枚ずつ歩いて、全部測る。
     await page.click('button[aria-label="ルールを見る"]');
     for (let i = 1; i <= 4; i++) {
       await page.waitForSelector('.swal2-popup');
       await page.waitForTimeout(400);
-      screens.push({
-        name: `ルール説明 ${i}/4`,
-        bad: await page.evaluate(CONTRAST_SCAN),
-        tap: await page.evaluate(TAP_SCAN)
-      });
+      screens.push(toScreen(`ルール説明 ${i}/4`, await scan(page)));
       await page.click('.swal2-confirm');
       await page.waitForTimeout(300);
     }
@@ -218,7 +118,7 @@ async function main() {
     await page.click('button:has-text("から")');
     await page.waitForSelector('.swal2-popup');
     await page.waitForTimeout(400);
-    screens.push({ name: 'やりなおす確認', bad: await page.evaluate(CONTRAST_SCAN), tap: await page.evaluate(TAP_SCAN) });
+    screens.push(toScreen('やりなおす確認', await scan(page)));
 
     // 勝ち・引き分けのポップアップは対局を最後まで進めないと出ないので、
     // 開いているポップアップの中に同じしるしを実際に差し込んで測る。
@@ -240,27 +140,63 @@ async function main() {
       );
       mk('error', '<span class="swal2-x-mark-line-left"></span><span class="swal2-x-mark-line-right"></span>');
     });
-    await page.waitForTimeout(200);
-    screens.push({
-      name: 'ポップアップのしるし（勝ち・引き分け含む）',
-      bad: await page.evaluate(CONTRAST_SCAN),
-      tap: []
-    });
+    // しるしは出てくるとき、ライブラリの演出で 0.5〜0.8 秒かけて透明から濃くなる。
+    // 途中で測ると、まだ薄い途中の色を測ってしまう（i と ! が 1.1〜1.4 と出た）。
+    // scanPage は祖先の opacity まで正しく掛けるので、待たずに測ると演出の途中が出る。
+    // 動きが終わるまで待ってから測る（終わらない演出に備えて 5 秒で打ち切る）。
+    await page.evaluate(() =>
+      Promise.race([
+        Promise.all(
+          [...document.querySelectorAll('.measure-injected')]
+            .flatMap((n) => n.getAnimations({ subtree: true }))
+            .map((a) => a.finished)
+        ),
+        new Promise((resolve) => setTimeout(resolve, 5000))
+      ])
+    );
+    // 差し込んだしるしは押すものではない。この画面のボタンは「やりなおす確認」で測ってある
+    screens.push(toScreen('ポップアップのしるし（勝ち・引き分け含む）', await scan(page), { taps: false }));
 
-    // しるしの線は文字ではなく図形なので、背景色として別に測る（基準は 3:1）
-    const marks = await page.evaluate(`(() => {
-      ${CONTRAST_HELPERS}
-      const popup = getComputedStyle(document.querySelector('.swal2-popup'));
-      const bg = parse(popup.backgroundColor);
+    // しるしの線は文字ではなく図形なので、背景色として別に測る（基準は 3:1）。
+    // scanPage は文字しか見ないので、ここだけはこの道具が自分で測る。
+    const marks = await page.evaluate(() => {
+      const cv = document.createElement('canvas');
+      cv.width = cv.height = 1;
+      const ctx = cv.getContext('2d', { willReadFrequently: true });
+      // 色は 1px 塗って読む（oklch() なども、ブラウザ自身に sRGB へ直させる）。
+      // ⚠️ getImageData の値はもうアルファで割ってある。ここで a で割ると 2 度割りになり、
+      //    半透明の色が実際より明るく出る。以前の測定はこれで比を甘く出していた。
+      const parse = (s) => {
+        ctx.clearRect(0, 0, 1, 1);
+        ctx.fillStyle = '#000';
+        ctx.fillStyle = s;
+        ctx.fillRect(0, 0, 1, 1);
+        const d = ctx.getImageData(0, 0, 1, 1).data;
+        return [d[0], d[1], d[2], d[3] / 255];
+      };
+      const over = (fg, bg) => {
+        const a = fg[3];
+        return [0, 1, 2].map((i) => fg[i] * a + bg[i] * (1 - a)).concat(1);
+      };
+      const lin = (c) => {
+        c /= 255;
+        return c <= 0.03928 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
+      };
+      const lum = ([r, g, b]) => 0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b);
+      const ratio = (a, b) => {
+        const l1 = lum(a), l2 = lum(b);
+        return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+      };
+      const bg = parse(getComputedStyle(document.querySelector('.swal2-popup')).backgroundColor);
       const out = [];
       for (const sel of ['.swal2-success-line-tip', '.swal2-x-mark-line-left']) {
         const el = document.querySelector('.measure-injected ' + sel);
         if (!el) continue;
-        const c = over(parse(getComputedStyle(el).backgroundColor), bg);
-        out.push({ sel, color: getComputedStyle(el).backgroundColor, ratio: Math.round(ratio(c, bg) * 100) / 100 });
+        const color = getComputedStyle(el).backgroundColor;
+        out.push({ sel, color, ratio: Math.round(ratio(over(parse(color), bg), bg) * 100) / 100 });
       }
       return out;
-    })()`);
+    });
     record(
       `[${label}] 勝ち・エラーのしるし（図形）3:1 以上`,
       marks.every((m) => m.ratio >= 3),
@@ -277,12 +213,12 @@ async function main() {
       record(
         `[${label}] ${s.name}: コントラスト 4.5:1 未満`,
         s.bad.length === 0,
-        s.bad.length ? JSON.stringify(s.bad) : '0件'
+        s.bad.length ? JSON.stringify(s.bad) : none(s.texts)
       );
       record(
-        `[${label}] ${s.name}: タップ領域 44px 未満`,
+        `[${label}] ${s.name}: タップ領域 ${TAP_MIN_PX}px 未満`,
         s.tap.length === 0,
-        s.tap.length ? JSON.stringify(s.tap) : '0件'
+        s.tap.length ? JSON.stringify(s.tap) : none(s.tapsChecked)
       );
     }
 
